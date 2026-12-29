@@ -13,7 +13,7 @@ export const json = (body: Record<string, unknown>, status = 200, headers?: Head
   NextResponse.json(body, { status, headers });
 
 /**
- * The visitor's address as Railway's edge reports it. X-Real-IP is set by the edge, which overwrites
+ * The visitor's address as the proxy in front (Traefik) reports it. X-Real-IP is set there, overwriting
  * whatever the client sent. The first X-Forwarded-For entry is the one a client can write itself, so
  * it never decides a rate limit; the last entry, appended by the hop in front of us, is the fallback.
  */
@@ -25,6 +25,25 @@ export function clientIp(req: Pick<NextRequest, 'headers'>) {
 }
 
 /**
+ * The address a rate limit counts. An IPv6 visitor holds a whole /64 and can use a new address for
+ * every request, so the /64 is what gets counted. URL parsing puts the address in one canonical form.
+ */
+export function rateLimitIp(ip: string) {
+  if (!ip.includes(':')) return ip;
+  let host: string;
+  try {
+    host = new URL(`http://[${ip}]/`).hostname.slice(1, -1);
+  } catch {
+    return ip;
+  }
+  const mapped = /^::ffff:([\da-f]+):([\da-f]+)$/.exec(host);
+  if (mapped) return mapped.slice(1).flatMap((h) => [parseInt(h, 16) >> 8, parseInt(h, 16) & 255]).join('.');
+  const [head, tail] = host.split('::').map((s) => (s ? s.split(':') : []));
+  if (tail) head.push(...Array(8 - head.length - tail.length).fill('0'), ...tail);
+  return `${head.slice(0, 4).join(':')}::/64`;
+}
+
+/**
  * In-memory, per server instance, and reset by every deploy. That is deliberate: the counters lived
  * in Postgres for one afternoon and the schema coupling took the quiz down twice. Anything that has
  * to hold across restarts belongs at the edge, where a Cloudflare rate limiting rule can refuse the
@@ -33,7 +52,7 @@ export function clientIp(req: Pick<NextRequest, 'headers'>) {
 const buckets = new Map<string, { count: number; resetAt: number }>();
 
 export function rateLimited(req: Pick<NextRequest, 'headers'>, route: string, max: number, windowMs = 10 * 60 * 1000) {
-  const key = `${route}:${clientIp(req)}`;
+  const key = `${route}:${rateLimitIp(clientIp(req))}`;
   const now = Date.now();
   const bucket = buckets.get(key);
   if (!bucket || now > bucket.resetAt) {
